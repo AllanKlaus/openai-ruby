@@ -7,7 +7,9 @@ module OpenAI
       # @api private
       #
       # @return [Float]
-      def self.monotonic_secs = Process.clock_gettime(Process::CLOCK_MONOTONIC)
+      def self.monotonic_secs
+        Process.clock_gettime(Process::CLOCK_MONOTONIC)
+      end
 
       # @api private
       #
@@ -15,15 +17,14 @@ module OpenAI
       #
       # @return [Enumerable<Module, Class>]
       def self.walk_namespaces(ns)
-        ns.constants(false).lazy.flat_map do
-          case (c = ns.const_get(_1, false))
-          in Module | Class
+        ns.constants(false).lazy.flat_map do |const_name|
+          c = ns.const_get(const_name, false)
+          if c.is_a?(Module) || c.is_a?(Class)
             walk_namespaces(c)
           else
             []
           end
-        end
-          .chain([ns])
+        end.chain([ns])
       end
 
       class << self
@@ -31,42 +32,40 @@ module OpenAI
         #
         # @return [String]
         def arch
-          case (arch = RbConfig::CONFIG["arch"])&.downcase
-          in nil
+          arch = RbConfig::CONFIG["arch"]&.downcase
+          case arch
+          when nil
             "unknown"
-          in /aarch64|arm64/
+          when /aarch64|arm64/
             "arm64"
-          in /x86_64/
+          when /x86_64/
             "x64"
-          in /arm/
+          when /arm/
             "arm"
           else
             "other:#{arch}"
           end
         end
 
-        # @api private
-        #
-        # @return [String]
         def os
-          case (host = RbConfig::CONFIG["host_os"])&.downcase
-          in nil
+          host = RbConfig::CONFIG["host_os"]&.downcase
+          case host
+          when nil
             "Unknown"
-          in /linux/
+          when /linux/
             "Linux"
-          in /darwin/
+          when /darwin/
             "MacOS"
-          in /freebsd/
+          when /freebsd/
             "FreeBSD"
-          in /openbsd/
+          when /openbsd/
             "OpenBSD"
-          in /mswin|mingw|cygwin|ucrt/
+          when /mswin|mingw|cygwin|ucrt/
             "Windows"
           else
             "Other:#{host}"
           end
         end
-      end
 
       class << self
         # @api private
@@ -75,12 +74,7 @@ module OpenAI
         #
         # @return [Boolean]
         def primitive?(input)
-          case input
-          in true | false | Numeric | Symbol | String
-            true
-          else
-            false
-          end
+          [TrueClass, FalseClass, Numeric, Symbol, String].any? { |klass| input.is_a?(klass) }
         end
 
         # @api private
@@ -89,11 +83,12 @@ module OpenAI
         #
         # @return [Boolean, Object]
         def coerce_boolean(input)
-          case input.is_a?(String) ? input.downcase : input
-          in "true"
-            true
-          in "false"
-            false
+          if input.is_a?(String)
+            case input.downcase
+            when "true" then true
+            when "false" then false
+            else input
+            end
           else
             input
           end
@@ -106,8 +101,8 @@ module OpenAI
         # @raise [ArgumentError]
         # @return [Boolean, nil]
         def coerce_boolean!(input)
-          case coerce_boolean(input)
-          in true | false | nil => coerced
+          coerced = coerce_boolean(input)
+          if [true, false, nil].include?(coerced)
             coerced
           else
             raise ArgumentError.new("Unable to coerce #{input.inspect} into boolean value")
@@ -121,6 +116,8 @@ module OpenAI
         # @return [Integer, Object]
         def coerce_integer(input)
           Integer(input, exception: false) || input
+        rescue
+          input
         end
 
         # @api private
@@ -130,34 +127,24 @@ module OpenAI
         # @return [Float, Object]
         def coerce_float(input)
           Float(input, exception: false) || input
+        rescue
+          input
         end
 
-        # @api private
-        #
-        # @param input [Object]
-        #
-        # @return [Hash{Object=>Object}, Object]
         def coerce_hash(input)
-          case input
-          in NilClass | Array | Set | Enumerator | StringIO | IO
+          if [NilClass, Array, Set, Enumerator, StringIO, IO].any? { |klass| input.is_a?(klass) }
             input
           else
             input.respond_to?(:to_h) ? input.to_h : input
           end
         end
 
-        # @api private
-        #
-        # @param input [Object]
-        #
-        # @raise [ArgumentError]
-        # @return [Hash{Object=>Object}, nil]
         def coerce_hash!(input)
-          case coerce_hash(input)
-          in Hash | nil => coerced
+          coerced = coerce_hash(input)
+          if coerced.is_a?(Hash) || coerced.nil?
             coerced
           else
-            message = "Expected a #{Hash} or #{OpenAI::Internal::Type::BaseModel}, got #{data.inspect}"
+            message = "Expected a #{Hash} or #{OpenAI::Internal::Type::BaseModel}, got #{input.inspect}"
             raise ArgumentError.new(message)
           end
         end
@@ -172,32 +159,18 @@ module OpenAI
         #
         # @return [Object]
         private def deep_merge_lr(lhs, rhs, concat: false)
-          case [lhs, rhs, concat]
-          in [Hash, Hash, _]
-            lhs.merge(rhs) { deep_merge_lr(_2, _3, concat: concat) }
-          in [Array, Array, true]
-            lhs.concat(rhs)
+          if lhs.is_a?(Hash) && rhs.is_a?(Hash)
+            lhs.merge(rhs) { |key, oldval, newval| deep_merge_lr(oldval, newval, concat: concat) }
+          elsif lhs.is_a?(Array) && rhs.is_a?(Array) && concat
+            lhs + rhs
           else
             rhs
           end
         end
 
-        # @api private
-        #
-        # Recursively merge one hash with another. If the values at a given key are not
-        # both hashes, just take the new value.
-        #
-        # @param values [Array<Object>]
-        #
-        # @param sentinel [Object, nil] the value to return if no values are provided.
-        #
-        # @param concat [Boolean] whether to merge sequences by concatenation.
-        #
-        # @return [Object]
         def deep_merge(*values, sentinel: nil, concat: false)
-          case values
-          in [value, *values]
-            values.reduce(value) do |acc, val|
+          if values.length > 0
+            values.reduce do |acc, val|
               deep_merge_lr(acc, val, concat: concat)
             end
           else
@@ -213,24 +186,49 @@ module OpenAI
         #
         # @return [Object, nil]
         def dig(data, pick, &blk)
-          case [data, pick]
-          in [_, nil]
-            data
-          in [Hash, Symbol] | [Array, Integer]
-            data.fetch(pick) { blk&.call }
-          in [Hash | Array, Array]
-            pick.reduce(data) do |acc, key|
-              case acc
-              in Hash if acc.key?(key)
-                acc.fetch(key)
-              in Array if key.is_a?(Integer) && key < acc.length
-                acc[key]
-              else
-                return blk&.call
+          if pick.nil?
+            return data
+          end
+
+          case data
+          when Hash
+            if pick.is_a?(Symbol)
+              data.fetch(pick, &blk)
+            elsif pick.is_a?(Array)
+              pick.reduce(data) do |acc, key|
+                if acc.is_a?(Hash) && acc.key?(key)
+                  acc.fetch(key)
+                elsif acc.is_a?(Array) && key.is_a?(Integer) && key < acc.length
+                  acc[key]
+                else
+                  return blk&.call if blk
+                  return nil
+                end
               end
+            elsif pick.respond_to?(:call)
+              pick.call(data)
+            else
+              blk&.call
             end
-          in [_, Proc]
-            pick.call(data)
+          when Array
+            if pick.is_a?(Integer)
+              data.fetch(pick, &blk)
+            elsif pick.is_a?(Array)
+              pick.reduce(data) do |acc, key|
+                if acc.is_a?(Hash) && acc.key?(key)
+                  acc.fetch(key)
+                elsif acc.is_a?(Array) && key.is_a?(Integer) && key < acc.length
+                  acc[key]
+                else
+                  return blk&.call if blk
+                  return nil
+                end
+              end
+            elsif pick.respond_to?(:call)
+              pick.call(data)
+            else
+              blk&.call
+            end
           else
             blk&.call
           end
@@ -599,29 +597,25 @@ module OpenAI
         #
         # @return [Object]
         def encode_content(headers, body)
-          # rubocop:disable Style/CaseEquality
-          # rubocop:disable Layout/LineLength
           content_type = headers["content-type"]
-          case [content_type, body]
-          in [OpenAI::Internal::Util::JSON_CONTENT, Hash | Array | -> { primitive?(_1) }]
+
+          if content_type =~ JSON_CONTENT && (body.is_a?(Hash) || body.is_a?(Array) || primitive?(body))
             [headers, JSON.generate(body)]
-          in [OpenAI::Internal::Util::JSONL_CONTENT, Enumerable] unless OpenAI::Internal::Type::FileInput === body
-            [headers, body.lazy.map { JSON.generate(_1) }]
-          in [%r{^multipart/form-data}, Hash | OpenAI::Internal::Type::FileInput]
+          elsif content_type =~ JSONL_CONTENT && body.is_a?(Enumerable) && !(OpenAI::Internal::Type::FileInput === body)
+            [headers, body.lazy.map { |item| JSON.generate(item) }]
+          elsif content_type =~ %r{^multipart/form-data} && (body.is_a?(Hash) || OpenAI::Internal::Type::FileInput === body)
             boundary, strio = encode_multipart_streaming(body)
-            headers = {**headers, "content-type" => "#{content_type}; boundary=#{boundary}"}
+            headers = { **headers, "content-type" => "#{content_type}; boundary=#{boundary}" }
             [headers, strio]
-          in [_, Symbol | Numeric]
+          elsif [Symbol, Numeric].any? { |klass| body.is_a?(klass) }
             [headers, body.to_s]
-          in [_, StringIO]
+          elsif body.is_a?(StringIO)
             [headers, body.string]
-          in [_, OpenAI::FilePart]
+          elsif body.is_a?(OpenAI::FilePart)
             [headers, body.content]
           else
             [headers, body]
           end
-          # rubocop:enable Layout/LineLength
-          # rubocop:enable Style/CaseEquality
         end
 
         # @api private
@@ -632,7 +626,6 @@ module OpenAI
         # @param text [String]
         def force_charset!(content_type, text:)
           charset = /charset=([^;\s]+)/.match(content_type)&.captures&.first
-
           return unless charset
 
           begin
@@ -757,21 +750,21 @@ module OpenAI
               offset = buffer.bytesize
               buffer << row
               while (match = re.match(buffer, cr_seen&.to_i || offset))
-                case [match.captures.first, cr_seen]
-                in ["\r", nil]
+                line_ending = match[1]
+                if line_ending == "\r" && cr_seen.nil?
                   cr_seen = match.end(1)
                   next
-                in ["\r" | "\r\n", Integer]
-                  y << buffer.slice!(..(cr_seen.pred))
+                elsif (line_ending == "\r" || line_ending == "\r\n") && cr_seen.is_a?(Integer)
+                  y << buffer.slice!(..(cr_seen - 1))
                 else
-                  y << buffer.slice!(..(match.end(1).pred))
+                  y << buffer.slice!(..(match.end(1) - 1))
                 end
                 offset = 0
                 cr_seen = nil
               end
             end
 
-            y << buffer.slice!(..(cr_seen.pred)) unless cr_seen.nil?
+            y << buffer.slice!(..(cr_seen - 1)) unless cr_seen.nil?
             y << buffer unless buffer.empty?
           end
         end
@@ -786,38 +779,43 @@ module OpenAI
         #
         # @return [Enumerable<Hash{Symbol=>Object}>]
         def decode_sse(lines)
-          # rubocop:disable Metrics/BlockLength
           chain_fused(lines) do |y|
-            blank = {event: nil, data: nil, id: nil, retry: nil}
+            blank = { event: nil, data: nil, id: nil, retry: nil }
             current = {}
 
             lines.each do |line|
-              case line.sub(/\R$/, "")
-              in ""
+              # Remove trailing line break
+              line = line.sub(/\R\z/, '')
+
+              if line.empty?
                 next if current.empty?
-                y << {**blank, **current}
+                y << blank.merge(current)
                 current = {}
-              in /^:/
+              elsif line.start_with?(':')
                 next
-              in /^([^:]+):\s?(.*)$/
-                field, value = Regexp.last_match.captures
+              elsif line =~ /^([^:]+):\s?(.*)$/
+                field = Regexp.last_match(1)
+                value = Regexp.last_match(2)
+
                 case field
-                in "event"
-                  current.merge!(event: value)
-                in "data"
-                  (current[:data] ||= String.new) << (value << "\n")
-                in "id" unless value.include?("\0")
-                  current.merge!(id: value)
-                in "retry" if /^\d+$/ =~ value
-                  current.merge!(retry: Integer(value))
-                else
+                when "event"
+                  current[:event] = value
+                when "data"
+                  current[:data] ||= String.new
+                  current[:data] << (value << "\n")
+                when "id"
+                  unless value.include?("\0")
+                    current[:id] = value
+                  end
+                when "retry"
+                  if value =~ /^\d+$/
+                    current[:retry] = Integer(value)
+                  end
                 end
-              else
               end
             end
-            # rubocop:enable Metrics/BlockLength
 
-            y << {**blank, **current} unless current.empty?
+            y << blank.merge(current) unless current.empty?
           end
         end
       end
